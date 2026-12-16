@@ -1,0 +1,6 @@
+interface:
+  display_name: "AIS-OS Update"
+  short_description: "Update AIS-OS to the latest kit without losing your changes"
+  default_prompt: "Use $aios-update to check for a new AIS-OS kit version and update my copy."
+policy:
+  allow_implicit_invocation: false

@@ -1,0 +1,833 @@
+#!/usr/bin/env python3
+"""aios-update: bring a newer upstream AIS-OS kit into your copy without losing what you built on it.
+
+    aios-update                  same as status
+    aios-update status           what's new upstream, in one screen
+    aios-update preview [--diff PATH]
+                                 every upstream file and what will happen to it; --diff shows
+                                 their change and yours side by side for one file
+    aios-update start [--base SHA]
+                                 back up, then merge in a separate folder (your copy is untouched)
+    aios-update validate         run the checks on the merged folder
+    aios-update finish [--accept-drops] [--no-push]
+                                 validate, commit, bring it into your copy, push
+    aios-update abort            throw the merge folder away (nothing in your copy changed)
+    aios-update rollback [--undo] [--no-push]
+                                 undo the last update with a new commit (--undo re-applies it)
+    aios-update history          past updates and rollbacks
+
+How it works. Your copy and the kit share git history. `start` does a real 3-way merge of the
+kit's latest commit into a new branch, checked out in a sibling folder (<repo>-update), so the
+copy you work in never sees a half-done merge. Files you own (config "ours") and kit files you
+don't want (config "skip") keep exactly your version. Anything both sides changed in the same
+place is left with conflict markers for you to fix in that folder. `finish` refuses to commit
+until the checks pass, then records the update as a merge commit, so next time only the newer
+kit commits show up.
+
+Backups: before anything, `start` tags your current commit (aios-update/backup-<time>) and, if
+you have uncommitted changes, a snapshot of them (...-wip). Restore by hand with
+`git reset --hard <tag>` if you ever need to; `rollback` is the normal undo.
+
+Config: .aios-update.json at the repo root (all keys optional):
+    {"upstream": {"remote": "upstream", "url": "https://github.com/<owner>/AIS-OS.git", "branch": "main"},
+     "ours":  ["decisions/log.md", "context/**"],   # your content: upstream edits are ignored
+     "skip":  ["docs/media/**"],                     # kit files you don't want
+     "validate": ["scripts/my-check"],               # extra commands, run in the merge folder
+     "push": {"remote": "origin", "branch": "main"}} # push right after finish/rollback
+Patterns: * within a folder, ** across folders, a trailing / means the whole folder.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+TRAILER_UP = "AIOS-Upstream"
+TRAILER_RB = "AIOS-Rollback"
+TRAILER_RE = "AIOS-Reapply"
+TAG_PREFIX = "aios-update/backup-"
+BRANCH_PREFIX = "aios-update/"
+
+
+class Fail(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- git helpers
+
+def git(*args, cwd=None, check=True, ok=(0,), env=None, input=None):
+    cmd = ["git", "-c", "core.quotePath=false", *args]
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env, input=input)
+    if check and p.returncode not in ok:
+        raise Fail(f"git {' '.join(args)} failed:\n{(p.stderr or p.stdout).strip()}")
+    return p
+
+
+def out(*args, cwd=None, **kw):
+    return git(*args, cwd=cwd, **kw).stdout.strip()
+
+
+def find_repo():
+    """Main checkout root, even when run from inside the merge folder."""
+    for start in (os.getcwd(), os.path.dirname(os.path.realpath(__file__))):
+        p = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=start, check=False)
+        if p.returncode == 0:
+            common = p.stdout.strip()
+            root = os.path.dirname(common) if os.path.basename(common) == ".git" else None
+            if root and os.path.isdir(root):
+                return root, common
+    raise Fail("not inside a git repository. In your AIS-OS folder run:\n"
+               "  git init && git add -A && git commit -m \"My AIS-OS\"")
+
+
+def name_status(a, b, cwd):
+    res = {}
+    for line in out("diff", "--name-status", "--no-renames", a, b, cwd=cwd).splitlines():
+        if not line.strip():
+            continue
+        st, path = line.split("\t", 1)
+        res[path] = st[0]
+    return res
+
+
+def blob(rev, path, cwd):
+    p = git("rev-parse", "-q", "--verify", f"{rev}:{path}", cwd=cwd, check=False)
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def short(sha):
+    return sha[:8]
+
+
+# ---------------------------------------------------------------- config + patterns
+
+def glob_re(pat):
+    if pat.endswith("/"):
+        pat += "**"
+    i, rx = 0, ""
+    while i < len(pat):
+        if pat.startswith("**/", i):
+            rx += "(?:.*/)?"
+            i += 3
+        elif pat.startswith("**", i):
+            rx += ".*"
+            i += 2
+        elif pat[i] == "*":
+            rx += "[^/]*"
+            i += 1
+        elif pat[i] == "?":
+            rx += "[^/]"
+            i += 1
+        else:
+            rx += re.escape(pat[i])
+            i += 1
+    return re.compile(rx + r"\Z")
+
+
+# With no config file: Nate Herk's AIS-OS kit, and the kit files that /onboard and daily use fill
+# with your own content. AIOS_KIT_URL overrides the kit URL (used by the tests).
+KIT_URL = os.environ.get("AIOS_KIT_URL", "https://github.com/nateherkai/AIS-OS.git")
+DEFAULT_OURS = ["decisions/log.md", "aios-intake.md", "connections.md", "context/", "archives/",
+                "audits/", "brainstorms/"]
+DEFAULT_SKIP = ["docs/media/"]
+
+
+def norm_url(url):
+    u = url.strip().lower().rstrip("/")
+    u = re.sub(r"^git@([^:]+):", r"https://\1/", u)
+    u = re.sub(r"^ssh://git@", "https://", u)
+    return u[:-4] if u.endswith(".git") else u
+
+
+class Config:
+    def __init__(self, root):
+        self.path = os.path.join(root, ".aios-update.json")
+        data = {}
+        if os.path.exists(self.path):
+            with open(self.path) as f:
+                data = json.load(f)
+        up = data.get("upstream", {})
+        self.url = up.get("url", KIT_URL if "remote" not in up else None)
+        self.remote = up.get("remote") or self.find_remote(root, self.url) or "upstream"
+        self.branch = up.get("branch", "main")
+        self.ours_raw = data.get("ours", DEFAULT_OURS)
+        self.skip_raw = data.get("skip", DEFAULT_SKIP)
+        self.ours = [glob_re(p) for p in self.ours_raw]
+        self.skip = [glob_re(p) for p in self.skip_raw]
+        self.validate = data.get("validate", [])
+        self.push = data.get("push")
+
+    @staticmethod
+    def find_remote(root, url):
+        """An existing remote already pointing at the kit (e.g. origin, if you cloned the kit)."""
+        if not url:
+            return None
+        for line in out("remote", "-v", cwd=root).splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[2] == "(fetch)" and norm_url(parts[1]) == norm_url(url):
+                return parts[0]
+        return None
+
+    def policy(self, path):
+        if any(r.match(path) for r in self.skip):
+            return "skip"
+        if any(r.match(path) for r in self.ours):
+            return "ours"
+        return None
+
+
+# ---------------------------------------------------------------- state
+
+def check_git_version():
+    v = re.search(r"(\d+)\.(\d+)", out("--version"))
+    if v and (int(v.group(1)), int(v.group(2))) < (2, 40):
+        raise Fail(f"needs git 2.40 or newer (you have {v.group(0)}). Update git, then run this again.")
+
+
+class Ctx:
+    def __init__(self):
+        check_git_version()
+        self.root, self.common = find_repo()
+        self.cfg = Config(self.root)
+        self.state_dir = os.path.join(self.common, "aios-update")
+        self.session_file = os.path.join(self.state_dir, "session.json")
+
+    @property
+    def up_ref(self):
+        return f"refs/remotes/{self.cfg.remote}/{self.cfg.branch}"
+
+    def session(self):
+        if not os.path.exists(self.session_file):
+            return None
+        with open(self.session_file) as f:
+            return json.load(f)
+
+    def save_session(self, s):
+        os.makedirs(self.state_dir, exist_ok=True)
+        with open(self.session_file, "w") as f:
+            json.dump(s, f, indent=2)
+
+    def drop_session(self):
+        if os.path.exists(self.session_file):
+            os.remove(self.session_file)
+
+    def head(self):
+        p = git("rev-parse", "-q", "--verify", "HEAD", cwd=self.root, check=False)
+        if p.returncode:
+            raise Fail('no commits yet. Save your current files first:\n  git add -A && git commit -m "My AIS-OS"')
+        return p.stdout.strip()
+
+    def fetch(self):
+        remotes = out("remote", cwd=self.root).split()
+        if self.cfg.remote not in remotes:
+            if not self.cfg.url:
+                raise Fail(f"no git remote '{self.cfg.remote}'. Add the kit's URL to "
+                           f".aios-update.json under upstream.url, or: git remote add {self.cfg.remote} <url>")
+            git("remote", "add", self.cfg.remote, self.cfg.url, cwd=self.root)
+            # never push to the kit by accident
+            git("remote", "set-url", "--push", self.cfg.remote, "DISABLED_upstream_is_read_only", cwd=self.root)
+        p = git("fetch", "-q", self.cfg.remote, self.cfg.branch, cwd=self.root, check=False)
+        if p.returncode != 0:
+            print(f"warning: could not fetch {self.cfg.remote} ({p.stderr.strip()}); using what was fetched before",
+                  file=sys.stderr)
+        p = git("rev-parse", "-q", "--verify", self.up_ref, cwd=self.root, check=False)
+        if p.returncode != 0:
+            raise Fail(f"no {self.cfg.remote}/{self.cfg.branch} yet; check the URL and your connection")
+        return p.stdout.strip()
+
+    def base(self, head, up, given=None):
+        if given:
+            return out("rev-parse", "--verify", given + "^{commit}", cwd=self.root)
+        p = git("merge-base", head, up, cwd=self.root, check=False)
+        if p.returncode == 0:
+            return p.stdout.strip()
+        return self.guess_base(head, up)
+
+    def guess_base(self, head, up, limit=300):
+        """No shared history (kit downloaded as a zip): pick the kit commit your files match best."""
+        def files(rev):
+            res = {}
+            for line in out("ls-tree", "-r", rev, cwd=self.root).splitlines():
+                meta, path = line.split("\t", 1)
+                res[path] = meta.split()[2]
+            return res
+        mine = files(head)
+        best, best_n, best_total = None, 0, 0
+        for c in out("rev-list", f"--max-count={limit}", up, cwd=self.root).split():
+            kit = files(c)
+            n = sum(1 for p, b in kit.items() if mine.get(p) == b)
+            if n > best_n:
+                best, best_n, best_total = c, n, len(kit)
+        if not best:
+            raise Fail("your copy shares no history or files with the kit.\n"
+                       "If you started from it, run: aios-update start --base <the kit commit you started from>")
+        desc = out("log", "-1", "--format=%h %ad %s", "--date=short", best, cwd=self.root)
+        print(f"Your copy shares no git history with the kit (downloaded as a zip?). It matches kit commit\n"
+              f"  {desc}\n  best ({best_n} of {best_total} kit files identical), so that is the starting point.\n"
+              f"  Wrong? Pass --base <commit>. After the first update this guess is never needed again.\n",
+              file=sys.stderr)
+        return best
+
+
+# ---------------------------------------------------------------- analysis
+
+def merge_tree(ctx, head, up, base):
+    args = ["merge-tree", "--write-tree", "--name-only", "--merge-base", base, head, up]
+    p = git(*args, cwd=ctx.root, ok=(0, 1))
+    lines = p.stdout.split("\n")
+    tree = lines[0].strip()
+    conflicts, i = [], 1
+    while i < len(lines) and lines[i].strip():
+        conflicts.append(lines[i].strip())
+        i += 1
+    messages = "\n".join(lines[i + 1:]).strip()
+    return tree, sorted(set(conflicts)), messages
+
+
+def classify(ctx, head, up, base):
+    theirs = name_status(base, up, ctx.root)
+    mine = name_status(base, head, ctx.root)
+    tree, conflicts, messages = merge_tree(ctx, head, up, base)
+    plan = {}
+    for path in sorted(set(theirs) | set(conflicts)):
+        pol = ctx.cfg.policy(path)
+        t, m = theirs.get(path), mine.get(path)
+        if pol == "skip":
+            kind = "skip"
+        elif pol == "ours":
+            kind = "ours"
+        elif path in conflicts:
+            kind = "conflict"
+        elif m:
+            kind = "same" if blob(head, path, ctx.root) == blob(up, path, ctx.root) else "merge"
+        else:
+            kind = {"A": "new", "M": "update", "D": "delete"}.get(t, "update")
+        plan[path] = kind
+    return plan, tree, messages, mine
+
+
+LABELS = [
+    ("new", "new from the kit, added as is"),
+    ("update", "kit changed, you never touched it: taken as is"),
+    ("delete", "kit deleted, you never touched it: deleted"),
+    ("same", "you already have the kit's exact version"),
+    ("merge", "both changed, merges cleanly: review after"),
+    ("conflict", "both changed the same place: you fix by hand"),
+    ("ours", "your file (config 'ours'): kit change ignored"),
+    ("skip", "kit file you don't want (config 'skip'): left out"),
+]
+
+
+def commits_between(ctx, a, b):
+    lines = out("log", "--format=%h %ad %s", "--date=short", f"{a}..{b}", cwd=ctx.root).splitlines()
+    return [l for l in lines if l.strip()]
+
+
+def last_events(ctx):
+    """Update / rollback / reapply commits reachable from HEAD, newest first."""
+    fmt = "%H%x1f%ad%x1f%s%x1f%B%x1e"
+    p = out("log", f"--format={fmt}", "--date=short", "-E",
+            f"--grep=^({TRAILER_UP}|{TRAILER_RB}|{TRAILER_RE}):", "HEAD", cwd=ctx.root)
+    events = []
+    for rec in p.split("\x1e"):
+        rec = rec.strip("\n")
+        if not rec:
+            continue
+        sha, date, subj, body = rec.split("\x1f", 3)
+        tr = dict(re.findall(r"^(AIOS-[A-Za-z]+):\s*(\S+)", body, re.M))
+        kind = "rollback" if TRAILER_RB in tr else "reapply" if TRAILER_RE in tr else "update"
+        events.append({"sha": sha, "date": date, "subject": subj, "kind": kind, "trailers": tr})
+    return events
+
+
+def rolled_back(ctx):
+    """The update commit currently undone by a rollback, if the newest event is a rollback."""
+    ev = last_events(ctx)
+    if ev and ev[0]["kind"] == "rollback":
+        return ev[0]
+    return None
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_status(ctx, a):
+    s = ctx.session()
+    if s:
+        print(f"Update in progress in {s['worktree']} (started {s['started']}).")
+        print("  Next: fix any conflicts there, then `aios-update finish` (or `aios-update abort`).")
+        return 0
+    up = ctx.fetch()
+    head = ctx.head()
+    rb = rolled_back(ctx)
+    base = ctx.base(head, up)
+    new = commits_between(ctx, base, up)
+    up_desc = out("log", "-1", "--format=%h %ad", "--date=short", up, cwd=ctx.root)
+    if rb:
+        print(f"Note: the last update was rolled back on {rb['date']} ({short(rb['sha'])}). "
+              "`aios-update rollback --undo` re-applies it.")
+    if not new:
+        print(f"Up to date with {ctx.cfg.remote}/{ctx.cfg.branch} ({up_desc}). Nothing new.")
+        return 0
+    plan, _, _, _ = classify(ctx, head, up, base)
+    print(f"{len(new)} new kit commit(s) on {ctx.cfg.remote}/{ctx.cfg.branch} (latest {up_desc}):")
+    for c in new[:15]:
+        print("  " + c)
+    if len(new) > 15:
+        print(f"  ... and {len(new) - 15} more")
+    print(f"\n{len(plan)} file(s):")
+    for kind, label in LABELS:
+        n = sum(1 for k in plan.values() if k == kind)
+        if n:
+            print(f"  {n:4d}  {kind:<8} {label}")
+    print("\nNext: `aios-update preview` for every file, then `aios-update start`.")
+    return 0
+
+
+def cmd_preview(ctx, a):
+    up = ctx.fetch()
+    head = ctx.head()
+    base = ctx.base(head, up, a.base)
+    if a.diff:
+        print(f"=== the kit's change to {a.diff} ({short(base)}..{short(up)}) ===")
+        print(out("diff", base, up, "--", a.diff, cwd=ctx.root) or "(no change)")
+        print(f"\n=== your change to {a.diff} ({short(base)}..{short(head)}) ===")
+        print(out("diff", base, head, "--", a.diff, cwd=ctx.root) or "(no change)")
+        return 0
+    plan, _, messages, _ = classify(ctx, head, up, base)
+    if not plan:
+        print("Nothing new from the kit.")
+        return 0
+    for kind, label in LABELS:
+        paths = [p for p, k in plan.items() if k == kind]
+        if not paths:
+            continue
+        print(f"\n{kind.upper()}: {label} ({len(paths)})")
+        for p in paths:
+            print("  " + p)
+    real = [p for p, k in plan.items() if k == "conflict"]
+    if real and messages:
+        print("\nGit's notes on the conflicts:")
+        for line in messages.splitlines():
+            if any(p in line for p in real):
+                print("  " + line)
+    print("\nSee one file both ways: aios-update preview --diff <path>")
+    return 0
+
+
+def worktree_path(ctx):
+    return ctx.root.rstrip("/") + "-update"
+
+
+def apply_policy(ctx, wt, head):
+    changed = out("diff", "--name-only", "--no-renames", head, cwd=wt).splitlines()
+    changed += out("ls-files", "--others", "--exclude-standard", cwd=wt).splitlines()
+    kept = []
+    for path in sorted(set(p for p in changed if p.strip())):
+        if not ctx.cfg.policy(path):
+            continue
+        if blob(head, path, wt):
+            git("checkout", head, "--", path, cwd=wt)
+        else:
+            git("rm", "-q", "-f", "--cached", "--ignore-unmatch", "--", path, cwd=wt)
+            fp = os.path.join(wt, path)
+            if os.path.lexists(fp):
+                os.remove(fp)
+        kept.append(path)
+    return kept
+
+
+def cmd_start(ctx, a):
+    if ctx.session():
+        raise Fail("an update is already in progress; `aios-update status` says where")
+    gd = out("rev-parse", "--absolute-git-dir", cwd=ctx.root)
+    if any(os.path.exists(os.path.join(gd, x)) for x in ("MERGE_HEAD", "rebase-merge", "rebase-apply")):
+        raise Fail("your copy is in the middle of a merge or rebase; finish that first")
+    up = ctx.fetch()
+    head = ctx.head()
+    base = ctx.base(head, up, a.base)
+    new = commits_between(ctx, base, up)
+    if not new:
+        print("Nothing new from the kit. Nothing to do.")
+        return 0
+    plan, tree, messages, _ = classify(ctx, head, up, base)
+
+    # 1. backup
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    tag, n = TAG_PREFIX + stamp, 1
+    while git("rev-parse", "-q", "--verify", f"refs/tags/{tag}", cwd=ctx.root, check=False).returncode == 0:
+        n += 1
+        tag = f"{TAG_PREFIX}{stamp}-{n}"
+    stamp = tag[len(TAG_PREFIX):]
+    git("tag", tag, head, cwd=ctx.root)
+    wip = out("stash", "create", cwd=ctx.root)
+    wip_tag = None
+    if wip:
+        wip_tag = tag + "-wip"
+        git("tag", wip_tag, wip, cwd=ctx.root)
+
+    # 2. merge folder on a new branch, filled with the merged tree (conflict markers included)
+    wt = worktree_path(ctx)
+    if os.path.exists(wt):
+        raise Fail(f"{wt} already exists; move it away or run `aios-update abort`")
+    branch = BRANCH_PREFIX + stamp
+    git("worktree", "add", "-q", "-b", branch, wt, head, cwd=ctx.root)
+    git("read-tree", "--reset", "-u", tree, cwd=wt)
+
+    # 3. your files and skipped kit files go back to exactly your version
+    kept = apply_policy(ctx, wt, head)
+
+    conflicts = [p for p, k in plan.items() if k == "conflict"]
+    ctx.save_session({
+        "started": dt.datetime.now().isoformat(timespec="seconds"),
+        "worktree": wt, "branch": branch, "head": head, "upstream": up, "base": base,
+        "backup": tag, "backup_wip": wip_tag, "conflicts": conflicts, "kept": kept,
+        "commits": len(new),
+    })
+    print(f"Backup: tag {tag}" + (f" (+ uncommitted changes in {wip_tag})" if wip_tag else ""))
+    print(f"Merged {len(new)} kit commit(s) into {wt} (branch {branch}). Your copy is untouched.")
+    if kept:
+        print(f"Kept your version of {len(kept)} file(s) (config ours/skip).")
+    if conflicts:
+        print(f"\n{len(conflicts)} file(s) need you (look for <<<<<<< markers):")
+        for p in conflicts:
+            print(f"  {os.path.join(wt, p)}")
+        print("\nFix them, then `aios-update validate` and `aios-update finish`.")
+    else:
+        print("\nNo conflicts. Next: `aios-update validate`, then `aios-update finish`.")
+    merges = [p for p, k in plan.items() if k == "merge"]
+    if merges:
+        print(f"Merged cleanly but worth a look ({len(merges)}): " + ", ".join(merges))
+    return 0
+
+
+MARKER = re.compile(r"^(<{7}|>{7})( |$)", re.M)
+
+
+def check_tree(ctx, s, wt):
+    """All checks. Returns (errors, warnings, drops) as lists of strings."""
+    head, up, base = s["head"], s["upstream"], s["base"]
+    errors, warnings, drops = [], [], []
+    git("add", "-A", cwd=wt)
+    tree = out("write-tree", cwd=wt)
+    changed = name_status(head, tree, wt)
+    theirs = name_status(base, up, wt)
+    mine = name_status(base, head, wt)
+
+    for path, st in changed.items():
+        fp = os.path.join(wt, path)
+        if st == "D" or not os.path.isfile(fp) or os.path.islink(fp):
+            continue
+        try:
+            with open(fp, encoding="utf-8") as f:
+                text = f.read()
+        except (UnicodeDecodeError, OSError):
+            continue
+        if MARKER.search(text):
+            errors.append(f"conflict markers left in {path}")
+            continue
+        if path.endswith(".json"):
+            try:
+                json.loads(text)
+            except ValueError as e:
+                errors.append(f"{path}: not valid JSON ({e})")
+        elif path.endswith(".jsonl"):
+            for n, line in enumerate(text.splitlines(), 1):
+                if line.strip():
+                    try:
+                        json.loads(line)
+                    except ValueError:
+                        errors.append(f"{path}:{n}: not valid JSON")
+                        break
+        first = text.split("\n", 1)[0]
+        if path.endswith(".py") or ("python" in first and first.startswith("#!")):
+            try:
+                compile(text, path, "exec")
+            except SyntaxError as e:
+                errors.append(f"{path}: Python syntax error line {e.lineno}")
+        elif path.endswith(".sh") or (first.startswith("#!") and re.search(r"\b(ba)?sh\b", first)):
+            p = subprocess.run(["bash", "-n", fp], capture_output=True, text=True)
+            if p.returncode:
+                errors.append(f"{path}: shell syntax error: {p.stderr.strip().splitlines()[0]}")
+        if os.path.basename(path) == "SKILL.md":
+            fm = re.match(r"\A---\n(.*?)\n---", text, re.S)
+            if not fm or not re.search(r"^name:\s*\S", fm.group(1), re.M) \
+                    or not re.search(r"^description:\s*\S", fm.group(1), re.M):
+                errors.append(f"{path}: SKILL.md needs front matter with name and description")
+
+    # skill names must be unique within each skills folder
+    for folder in (".claude/skills", ".agents/skills"):
+        names = {}
+        for path in out("ls-files", "--", f"{folder}/*/SKILL.md", cwd=wt).splitlines():
+            try:
+                with open(os.path.join(wt, path), encoding="utf-8") as f:
+                    m = re.search(r"^name:\s*['\"]?([^'\"\n]+)", f.read(), re.M)
+            except OSError:
+                continue
+            if m:
+                names.setdefault(m.group(1).strip(), []).append(path)
+        for n, paths in names.items():
+            if len(paths) > 1:
+                errors.append(f"two skills named '{n}': {', '.join(paths)}")
+
+    # your files and skipped files: byte for byte your version
+    for path in changed:
+        if ctx.cfg.policy(path):
+            errors.append(f"{path} is protected by config ({ctx.cfg.policy(path)}) but changed")
+
+    # nothing of yours lost
+    for path, st in changed.items():
+        if st != "D":
+            continue
+        if theirs.get(path) == "D" and path not in mine:
+            continue  # kit deleted a file you never touched
+        errors.append(f"{path} is yours (or you changed it) and would be deleted")
+    # lines now living in a changed file, so a line moved to another file counts as moved, not lost
+    where = {}
+    for path, st in changed.items():
+        if st == "D":
+            continue
+        try:
+            with open(os.path.join(wt, path), encoding="utf-8") as f:
+                for line in f.read().splitlines():
+                    where.setdefault(line, set()).add(path)
+        except (UnicodeDecodeError, OSError):
+            continue
+    for path in mine:
+        if mine[path] == "D" or path not in changed or changed[path] == "D":
+            continue
+        diff = out("diff", "-U0", base, head, "--", path, cwd=wt)
+        added = [l[1:] for l in diff.splitlines()
+                 if l.startswith("+") and not l.startswith("+++") and l[1:].strip()]
+        if not added:
+            continue
+        try:
+            with open(os.path.join(wt, path), encoding="utf-8") as f:
+                now = set(f.read().splitlines())
+        except (UnicodeDecodeError, OSError):
+            continue
+        missing = [l for l in added if l not in now]
+        hits = {}
+        for l in missing:
+            for other in where.get(l, set()) - {path}:
+                hits[other] = hits.get(other, 0) + 1
+        moved, gone = {}, []
+        for l in missing:
+            other = where.get(l, set()) - {path}
+            if other:
+                dest = max(sorted(other), key=lambda o: hits[o])
+                moved.setdefault(dest, []).append(l)
+            else:
+                gone.append(l)
+        for dest, lines in moved.items():
+            warnings.append(f"{path}: {len(lines)} of your line(s) moved to {dest}")
+        if gone:
+            drops.append(f"{path}: {len(gone)} of your {len(added)} added line(s) are gone, e.g. "
+                         + " | ".join(m.strip()[:70] for m in gone[:3]))
+        elif not moved:
+            warnings.append(f"{path}: you had customized it; all your lines are still there, review the merge")
+
+    for cmd in ctx.cfg.validate:
+        p = subprocess.run(cmd, shell=True, cwd=wt, capture_output=True, text=True)
+        if p.returncode:
+            tail = (p.stdout + p.stderr).strip().splitlines()[-3:]
+            errors.append(f"check failed: {cmd}: " + " / ".join(tail))
+    return errors, warnings, drops, tree
+
+
+def report(errors, warnings, drops):
+    for w in warnings:
+        print("  review: " + w)
+    for d in drops:
+        print("  DROPPED: " + d)
+    for e in errors:
+        print("  ERROR: " + e)
+
+
+def need_session(ctx):
+    s = ctx.session()
+    if not s:
+        raise Fail("no update in progress; `aios-update start` begins one")
+    if not os.path.isdir(s["worktree"]):
+        raise Fail(f"merge folder {s['worktree']} is gone; run `aios-update abort` to clear the session")
+    return s
+
+
+def cmd_validate(ctx, a):
+    s = need_session(ctx)
+    errors, warnings, drops, _ = check_tree(ctx, s, s["worktree"])
+    report(errors, warnings, drops)
+    if errors:
+        print(f"\nNot ready: {len(errors)} problem(s).")
+        return 1
+    if drops:
+        print("\nChecks pass, but some of your lines are gone. If that's on purpose: finish --accept-drops")
+        return 1
+    print("\nAll checks pass. Next: `aios-update finish`.")
+    return 0
+
+
+def push(ctx, a):
+    if a.no_push or not ctx.cfg.push:
+        if ctx.cfg.push:
+            print("Not pushed (--no-push). Push before anything rebases your branch, or the merge is flattened.")
+        return
+    r, b = ctx.cfg.push.get("remote", "origin"), ctx.cfg.push.get("branch", "main")
+    p = git("push", "-q", r, f"HEAD:{b}", cwd=ctx.root, check=False)
+    if p.returncode:
+        print(f"WARNING: push to {r}/{b} failed: {p.stderr.strip()}\n"
+              f"  Push by hand now (git push {r} HEAD:{b}) so a later rebase can't flatten the merge.")
+    else:
+        print(f"Pushed to {r}/{b}.")
+
+
+def sync_with_push_remote(ctx):
+    """Bring in new commits from the push remote before merging, so the push is a fast-forward."""
+    if not ctx.cfg.push:
+        return
+    r, b = ctx.cfg.push.get("remote", "origin"), ctx.cfg.push.get("branch", "main")
+    if git("fetch", "-q", r, b, cwd=ctx.root, check=False).returncode:
+        return
+    behind = out("rev-list", "--count", f"HEAD..{r}/{b}", cwd=ctx.root)
+    if behind != "0":
+        p = git("rebase", "-q", "--autostash", "--rebase-merges", f"{r}/{b}", cwd=ctx.root, check=False)
+        if p.returncode:
+            git("rebase", "--abort", cwd=ctx.root, check=False)
+            raise Fail(f"your copy is behind {r}/{b} and could not catch up cleanly; pull by hand, then finish")
+
+
+def cmd_finish(ctx, a):
+    s = need_session(ctx)
+    wt = s["worktree"]
+    errors, warnings, drops, tree = check_tree(ctx, s, wt)
+    report(errors, warnings, drops)
+    if errors:
+        raise Fail(f"{len(errors)} problem(s); fix them in {wt} and run finish again")
+    if drops and not a.accept_drops:
+        raise Fail("some of your lines are gone; restore them, or finish --accept-drops if that's on purpose")
+
+    up, head = s["upstream"], s["head"]
+    kit = out("log", "-1", "--format=%h %ad", "--date=short", up, cwd=wt)
+    msg = (f"aios-update: merge {ctx.cfg.remote}/{ctx.cfg.branch} {kit} ({s['commits']} kit commit(s))\n\n"
+           f"Kept your version: {len(s['kept'])} file(s). Fixed by hand: {len(s['conflicts'])} file(s).\n\n"
+           f"{TRAILER_UP}: {up}\nAIOS-Base: {s['base']}\nAIOS-Backup: {s['backup']}\n")
+    commit = out("commit-tree", tree, "-p", head, "-p", up, cwd=wt, input=msg)
+    git("update-ref", "HEAD", commit, cwd=wt)
+
+    sync_with_push_remote(ctx)
+    p = git("merge", "-q", "--autostash", "--no-edit", s["branch"], cwd=ctx.root, check=False)
+    if p.returncode:
+        git("merge", "--abort", cwd=ctx.root, check=False)
+        raise Fail(f"could not bring the update into your copy:\n{p.stderr.strip()}\n"
+                   f"The finished update is safe on branch {s['branch']}; merge it by hand.")
+    git("worktree", "remove", "--force", wt, cwd=ctx.root)
+    git("branch", "-q", "-D", s["branch"], cwd=ctx.root)
+    ctx.drop_session()
+    print(f"\nUpdated to kit {kit}. Commit {short(commit)}. Backup tag {s['backup']}.")
+    push(ctx, a)
+    return 0
+
+
+def cmd_abort(ctx, a):
+    s = ctx.session()
+    if not s:
+        print("No update in progress.")
+        return 0
+    if os.path.isdir(s["worktree"]):
+        git("worktree", "remove", "--force", s["worktree"], cwd=ctx.root)
+    git("worktree", "prune", cwd=ctx.root)
+    git("branch", "-q", "-D", s["branch"], cwd=ctx.root, check=False)
+    ctx.drop_session()
+    print(f"Aborted. Your copy was never touched. Backup tag {s['backup']} kept.")
+    return 0
+
+
+def cmd_rollback(ctx, a):
+    if ctx.session():
+        raise Fail("an update is in progress; `aios-update abort` it first")
+    ev = last_events(ctx)
+    if a.undo:
+        if not ev or ev[0]["kind"] != "rollback":
+            raise Fail("the last update event is not a rollback; nothing to re-apply")
+        target, trailer, verb = ev[0]["sha"], TRAILER_RE, "re-applied"
+        args = ["revert", "--no-edit", "--no-commit", target]
+    else:
+        if not ev:
+            raise Fail("no update to roll back")
+        if ev[0]["kind"] == "rollback":
+            raise Fail("the last update is already rolled back (`rollback --undo` re-applies it)")
+        upd = ev[0]  # an update merge, or a re-apply commit
+        target, trailer, verb = upd["sha"], TRAILER_RB, "rolled back"
+        args = ["revert", "--no-edit", "--no-commit"] + (["-m", "1"] if upd["kind"] == "update" else []) + [target]
+    st = out("status", "--porcelain", "--untracked-files=no", cwd=ctx.root)
+    stashed = False
+    if st:
+        git("stash", "push", "-q", "-m", "aios-update rollback autostash", cwd=ctx.root)
+        stashed = True
+    try:
+        p = git(*args, cwd=ctx.root, check=False)
+        if p.returncode:
+            git("revert", "--abort", cwd=ctx.root, check=False)
+            raise Fail(f"could not {verb.split()[0]} cleanly:\n{p.stderr.strip()}")
+        subj = out("log", "-1", "--format=%s", target, cwd=ctx.root)
+        msg = f"aios-update: {verb} \"{subj}\"\n\n{trailer}: {target}\n"
+        git("commit", "-q", "-F", "-", cwd=ctx.root, input=msg)
+    finally:
+        if stashed:
+            p = git("stash", "pop", "-q", cwd=ctx.root, check=False)
+            if p.returncode:
+                print("WARNING: your uncommitted changes are in `git stash list`; restore with git stash pop")
+    print(f"{verb.capitalize()}: {short(target)} {subj}")
+    push(ctx, a)
+    return 0
+
+
+def cmd_history(ctx, a):
+    ev = last_events(ctx)
+    if not ev:
+        print("No updates yet.")
+        return 0
+    for e in ev:
+        print(f"{e['date']}  {short(e['sha'])}  {e['kind']:<8} {e['subject']}")
+    tags = out("tag", "--list", TAG_PREFIX + "*", cwd=ctx.root).split()
+    if tags:
+        print(f"\nBackup tags ({len(tags)}): newest {tags[-1]}")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="aios-update", description=__doc__.split("\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog="\n".join(__doc__.split("\n")[1:]))
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("status")
+    p = sub.add_parser("preview")
+    p.add_argument("--diff", metavar="PATH")
+    p.add_argument("--base", help=argparse.SUPPRESS)
+    p = sub.add_parser("start")
+    p.add_argument("--base", metavar="SHA", help="kit commit you started from, if histories are unrelated")
+    sub.add_parser("validate")
+    p = sub.add_parser("finish")
+    p.add_argument("--accept-drops", action="store_true")
+    p.add_argument("--no-push", action="store_true")
+    sub.add_parser("abort")
+    p = sub.add_parser("rollback")
+    p.add_argument("--undo", action="store_true")
+    p.add_argument("--no-push", action="store_true")
+    sub.add_parser("history")
+    a = ap.parse_args()
+    cmds = {"status": cmd_status, "preview": cmd_preview, "start": cmd_start, "validate": cmd_validate,
+            "finish": cmd_finish, "abort": cmd_abort, "rollback": cmd_rollback, "history": cmd_history}
+    if not a.cmd:
+        a.cmd = "status"
+    try:
+        return cmds[a.cmd](Ctx(), a)
+    except Fail as e:
+        print(f"aios-update: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
