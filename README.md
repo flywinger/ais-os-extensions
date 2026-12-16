@@ -122,7 +122,7 @@ No. It's an unofficial add-on, not affiliated with or endorsed by Nate Herk or A
 
 I'm Chris Lannon. I build AI systems on camera on YouTube: [youtube.com/@chrislannon](https://www.youtube.com/@chrislannon).
 
-If you want an AI operating system set up and run for your agency or business, that's what we do at [ProfitLab](https://profitlab.ai/?utm_source=github&utm_medium=referral&utm_campaign=ais-os-extensions).
+If you want an AI operating system set up and run for your agency or business, that's what we do at [profitlab.ai](https://profitlab.ai/?utm_source=github&utm_medium=referral&utm_campaign=ais-os-extensions).
 
 ## License
 
