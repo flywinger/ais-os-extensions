@@ -116,6 +116,10 @@ No. It's an unofficial add-on, not affiliated with or endorsed by Nate Herk or A
 
 `python3 tests/test_aios_update.py` runs 8 end-to-end tests on made-up repos: a full update with a clash, protected files, a skipped file, a second update, rollback and redo, dropped lines, a zip download, and the no-settings defaults. They run on every push.
 
+## Feedback
+
+This repo doesn't accept pull requests. Found a bug or have an idea? [Open an issue](https://github.com/flywinger/ais-os-extensions/issues).
+
 ## Credits
 
 [AIS-OS](https://github.com/nateherkai/AIS-OS) is by Nate Herk, MIT licensed. If you don't have it yet, start there.
