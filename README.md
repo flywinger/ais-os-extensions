@@ -4,6 +4,8 @@ Free, unofficial add-ons for [Nate Herk's AIS-OS](https://github.com/nateherkai/
 
 I ran it on my own AIS-OS first. Nate's kit had 4 new commits touching 90 files. 4 of those files clashed with mine. All 90 came in, and nothing of mine was lost. The 3 lines of mine that changed, I changed on purpose. [See a full example run.](docs/example-run.md)
 
+**Building AI for clients?** The ProfitLab partner program pays independent consultants to make AI work inside small businesses and agencies. [See the partner program.](https://profitlab.ai/partners?utm_source=github&utm_medium=referral&utm_campaign=ais-os-extensions&utm_content=top)
+
 ## The problem
 
 You ran `/onboard`. You filled in your context, logged decisions, wrote your own skills. Then Nate ships an update: new skills like `/grill-me`, a better `/audit`.
@@ -117,6 +119,12 @@ No. It's an unofficial add-on, not affiliated with or endorsed by Nate Herk or A
 ## Credits
 
 [AIS-OS](https://github.com/nateherkai/AIS-OS) is by Nate Herk, MIT licensed. If you don't have it yet, start there.
+
+## Get paid to make AI work inside small businesses
+
+If you build systems like this for yourself, you can get paid to build them for clients. The ProfitLab partner program licenses independent consultants as forward deployed engineers. You find the work worth taking off a team's plate, scope it, build the jobs with the system's AI, get the team using it and prove the result. ProfitLab sets up, hosts and updates every install, so there's no code to write and no server to run.
+
+It opens to the waitlist first: [profitlab.ai/partners](https://profitlab.ai/partners?utm_source=github&utm_medium=referral&utm_campaign=ais-os-extensions&utm_content=section). Have agency clients instead? You can refer them from the same page.
 
 ## Who made this
 
